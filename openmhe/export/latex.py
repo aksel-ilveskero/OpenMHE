@@ -220,7 +220,8 @@ def objective_to_latex(
 
     has_process = any(_term_kind(t) == "PROCESS" for t in terms)
     has_input = any(
-        _term_kind(t) in ("INPUT_TRACKING", "INPUT_REG", "INPUT_RANDOM_WALK")
+        _term_kind(t)
+        in ("INPUT_TRACKING", "INPUT_REG", "INPUT_RANDOM_WALK", "UNKNOWN_INPUT")
         for t in terms
     )
 
@@ -281,6 +282,10 @@ def objective_to_latex(
             body = f"{sym.reg_weight}\\, {norm}"
             desc = sym.descriptions[kind] if underbrace else None
             lines.append(_sum_prefix(lo, hi, sym) + _wrap_underbrace(body, desc))
+        elif kind in ("KNOWN_INPUT", "UNKNOWN_INPUT"):
+            # Input partition only: no cost row (known inputs are data,
+            # unknown inputs are free decision variables).
+            pass
         else:
             raise ValueError(f"Cannot render unknown term type: {kind!r}")
 

@@ -235,3 +235,47 @@ def test_constrained_random_walk_defect():
     obj.add(mhe.InputRandomWalk([1], lambda_u=1.0))
     tex = obj.to_latex(form="constrained")
     assert r"\delta_{k} = u^{(1)}_{k} - u^{(1)}_{k-1}" in tex
+
+
+def _partition_objective(partition_term):
+    obj = mhe.ObjectiveBuilder()
+    obj.add(mhe.MeasurementTerm(mhe.L2Penalty(), mhe.NoiseWeight(2, cov=0.5)))
+    obj.add(mhe.ProcessTerm(mhe.L2Penalty(), mhe.NoiseWeight(7, cov=0.001)))
+    obj.add(partition_term)
+    obj.add(mhe.InputRandomWalk([1], lambda_u=1.0))
+    return obj
+
+
+@pytest.mark.parametrize("form", ["substituted", "constrained"])
+def test_known_input_renders_without_cost_row(form):
+    """KnownInput adds no cost term and does not break either form."""
+    with_known = _partition_objective(mhe.KnownInput([0])).to_latex(form=form)
+    obj = mhe.ObjectiveBuilder()
+    obj.add(mhe.MeasurementTerm(mhe.L2Penalty(), mhe.NoiseWeight(2, cov=0.5)))
+    obj.add(mhe.ProcessTerm(mhe.L2Penalty(), mhe.NoiseWeight(7, cov=0.001)))
+    obj.add(mhe.InputRandomWalk([1], lambda_u=1.0))
+    assert with_known == obj.to_latex(form=form)
+
+
+def test_known_input_only_has_no_input_decision_variable():
+    """A fully known input is data, not an optimisation variable."""
+    obj = mhe.ObjectiveBuilder()
+    obj.add(mhe.MeasurementTerm(mhe.L2Penalty(), mhe.NoiseWeight(2, cov=0.5)))
+    obj.add(mhe.ProcessTerm(mhe.L2Penalty(), mhe.NoiseWeight(7, cov=0.001)))
+    obj.add(mhe.KnownInput([0, 1]))
+    tex = obj.to_latex()
+    assert r"\min_{\substack{x_{t-N:t},\, w_{t-N:t-1}}}" in tex
+
+
+@pytest.mark.parametrize("form", ["substituted", "constrained"])
+def test_unknown_input_renders(form):
+    """UnknownInput adds no cost term; u stays a decision variable."""
+    obj = mhe.ObjectiveBuilder()
+    obj.add(mhe.MeasurementTerm(mhe.L2Penalty(), mhe.NoiseWeight(2, cov=0.5)))
+    obj.add(mhe.ProcessTerm(mhe.L2Penalty(), mhe.NoiseWeight(7, cov=0.001)))
+    obj.add(mhe.UnknownInput([0, 1]))
+    tex = obj.to_latex(form=form)
+    if form == "substituted":
+        assert "u_{t-N:t-1}" in tex
+    else:
+        assert r"\underset{x,\, u}" in tex
