@@ -1,6 +1,8 @@
 CompileFlags:
   Add:
-    - -Ic_generated_code
+    - -std=c99
+    - -I/home/aksel/Code/Moving-Horizon/OpenMHE/c_generated_code
+    - -I/home/aksel/Code/Moving-Horizon/OpenMHE/openmhe/c_solver/include
     - -I/home/aksel/Code/acados/include
     - -I/home/aksel/Code/acados/include/acados
     - -I/home/aksel/Code/acados/include/blasfeo/include

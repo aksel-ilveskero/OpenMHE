@@ -74,11 +74,15 @@ def _weight_to_cov(W: np.ndarray, name: str) -> np.ndarray:
 
 def _plant_Q_from_process(proc, nx: int) -> np.ndarray:
     """Return ``nx x nx`` plant process covariance ``Q`` (supports sparse kinematics)."""
+    from openmhe.builder.input_regs import plant_process_cov
+
     G = getattr(proc, "_G_proc", None)
     if G is not None:
-        from openmhe.builder.input_regs import plant_process_cov
-
         return plant_process_cov(G, proc.weight.W, nx)
+    G_user = getattr(proc, "G", None)
+    if G_user is not None:
+        # Before build_mhe_solver has merged channels (initial covariance).
+        return plant_process_cov(G_user, proc.weight.W, nx)
 
     W_plant = np.asarray(proc.weight.W, dtype=float)
     if W_plant.shape != (nx, nx):
@@ -100,8 +104,6 @@ def _plant_Q_from_process(proc, nx: int) -> np.ndarray:
     G_plant = np.zeros((nx, active.size))
     for j, idx in enumerate(active):
         G_plant[idx, j] = 1.0
-    from openmhe.builder.input_regs import plant_process_cov
-
     return plant_process_cov(G_plant, W_sparse, nx)
 
 

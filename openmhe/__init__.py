@@ -56,6 +56,7 @@ from .builder import (
     lti_ls_decision_hessian,
     run_c_solver,
     run_solver,
+    unload_c_libs,
 )
 from .export import LatexSymbols, objective_to_latex
 from .paths import get_codegen_dir, get_data_root, get_mhe_json_dir, mhe_json_path
@@ -84,6 +85,7 @@ __all__ = [
     "lti_ls_decision_hessian",
     "run_solver",
     "run_c_solver",
+    "unload_c_libs",
     "get_data_root",
     "get_mhe_json_dir",
     "get_codegen_dir",

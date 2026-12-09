@@ -8,7 +8,7 @@
 - Running the solver (Python run_solver)
 - Penalty functions
     - BasePenalty
-    - L1 penalty
+    - L1 penalty (exact via soft-constraint slacks; smoothed epsilon > 0 via CONL)
     - L2 penalty
     - Huber penalty
     - Deadzone penalty
@@ -58,7 +58,7 @@
 
 - Real-time performance (target: solve + overhead < dt, ~1 ms on ot_22)
     - Baseline (N=3 subsample): ~1.8 ms/window full RTI, ~1.34 ms/window fast path
-    - Phase 2 fast path: standalone QP RHS from openmhe_mhe_extra (skip Acados lin submodules)
+    - Phase 2 fast path: standalone QP RHS from openmhe_mhe_extra (dynamics Jacobian already skipped via compute_fun)
     - Smaller QP if acceptable: fewer augmented regulator states, horizon tuning
     - Further qp_solver / condensing experiments if needed after Phase 2
 
@@ -67,7 +67,7 @@
 
 - C driver / test polish (low priority)
     - In-place warm-start via blasfeo_dveccp on nlp_out->ux (uniform nx/nu assumed)
-    - Test isolation: test_c_runner_parity fails when run after test_lti_fast in same process (Acados shared-lib dimension pollution)
+    - Fixed-P_arrival parity: run_solver centres the arrival term on the warm start, run_c_solver on 0 (~1e-2 gap)
 
 - Numerics (optional)
     - Per-state diagonal scaling for stiff OpenTorsion minimal realizations (float32 ruled out for 22-disk model)

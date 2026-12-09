@@ -12,7 +12,13 @@ from pathlib import Path
 import numpy as np
 
 from openmhe.builder.input_regs import unmeasured_input_indices
-from openmhe.builder.solver import WindowStep, _lti_fast_enabled, _precompute_yrefs
+from openmhe.builder.solver import (
+    WindowStep,
+    _lti_fast_enabled,
+    _precompute_yrefs,
+    _runtime_input_bounds,
+    _split_yrefs,
+)
 from openmhe.frontend.acados_runtime import (
     acados_root,
     blasfeo_target_define,
@@ -52,6 +58,7 @@ class _RunConfig(ctypes.Structure):
         ("lti_linear_ls_fast", ctypes.c_int),
         ("linear_ls", ctypes.c_int),
         ("output_stage", ctypes.c_int),
+        ("n_l1", ctypes.c_int),
     ]
 
 
@@ -123,7 +130,26 @@ def _build_filter_setup(solver, has_arrival: bool):
     )
 
 
-def _build_run_lib(*, force: bool = False) -> Path:
+def _run_quiet_make(cmd: list[str], *, env: dict[str, str], verbose: bool) -> None:
+    """Run ``make``; suppress compiler chatter unless ``verbose`` or on failure."""
+    if verbose:
+        subprocess.run(cmd, check=True, env=env)
+        return
+    completed = subprocess.run(
+        cmd, check=False, env=env, capture_output=True, text=True
+    )
+    if completed.returncode == 0:
+        return
+    if completed.stdout:
+        sys.stderr.write(completed.stdout)
+    if completed.stderr:
+        sys.stderr.write(completed.stderr)
+    raise subprocess.CalledProcessError(
+        completed.returncode, cmd, completed.stdout, completed.stderr
+    )
+
+
+def _build_run_lib(*, force: bool = False, verbose: bool = False) -> Path:
     """Compile ``libopenmhe_mhe_run.so`` if missing or stale."""
     codegen = get_codegen_dir()
     header = codegen / "acados_solver_openmhe_mhe.h"
@@ -134,6 +160,7 @@ def _build_run_lib(*, force: bool = False) -> Path:
 
     run_src = _C_SOLVER_DIR / "src" / "run_loop.c"
     filter_src = _C_SOLVER_DIR / "src" / "filter_arrival.c"
+    fast_src = _C_SOLVER_DIR / "src" / "lti_fast.c"
     run_obj = _C_SOLVER_DIR / "build" / "run_loop.o"
     stale_obj = run_obj.is_file() and run_obj.stat().st_mtime < header.stat().st_mtime
     if (
@@ -143,6 +170,7 @@ def _build_run_lib(*, force: bool = False) -> Path:
         and _RUN_LIB.stat().st_mtime >= header.stat().st_mtime
         and _RUN_LIB.stat().st_mtime >= run_src.stat().st_mtime
         and _RUN_LIB.stat().st_mtime >= filter_src.stat().st_mtime
+        and _RUN_LIB.stat().st_mtime >= fast_src.stat().st_mtime
     ):
         return _RUN_LIB
 
@@ -155,10 +183,10 @@ def _build_run_lib(*, force: bool = False) -> Path:
     env["CODEGEN_DIR"] = str(codegen)
     env["ACADOS_DIR"] = acados_root()
     env["BLASFEO_TARGET_DEFINE"] = blasfeo_target_define()
-    subprocess.run(
+    _run_quiet_make(
         ["make", "-C", str(_C_SOLVER_DIR), f"CODEGEN_DIR={codegen}"],
-        check=True,
         env=env,
+        verbose=verbose,
     )
     return _RUN_LIB
 
@@ -185,7 +213,23 @@ def _unload_shared_lib(lib: ctypes.CDLL | None) -> None:
         libc.dlclose(ctypes.c_void_p(handle))
 
 
-def _load_run_lib(*, rebuild: bool = False) -> ctypes.CDLL:
+def unload_c_libs() -> None:
+    """Release the C driver and the generated OCP library loaded by ``run_c_solver``.
+
+    Both are opened with ``RTLD_GLOBAL`` and kept between calls.  While loaded,
+    a later ``build_mhe_solver`` with different dimensions in the same process
+    binds to the stale ``openmhe_mhe`` symbols.  Call this before rebuilding a
+    differently shaped problem (e.g. between tests).
+    """
+    global _RUN_LIB_HANDLE, _OCP_LIB_HANDLE, _LOADED_HEADER_MTIME
+    _unload_shared_lib(_RUN_LIB_HANDLE)
+    _unload_shared_lib(_OCP_LIB_HANDLE)
+    _RUN_LIB_HANDLE = None
+    _OCP_LIB_HANDLE = None
+    _LOADED_HEADER_MTIME = None
+
+
+def _load_run_lib(*, rebuild: bool = False, verbose: bool = False) -> ctypes.CDLL:
     """Load (or reload) the C sliding-window driver and Acados OCP library."""
     global _RUN_LIB_HANDLE, _OCP_LIB_HANDLE, _LOADED_HEADER_MTIME
 
@@ -194,7 +238,7 @@ def _load_run_lib(*, rebuild: bool = False) -> ctypes.CDLL:
     header = codegen / "acados_solver_openmhe_mhe.h"
     header_mtime = header.stat().st_mtime if header.is_file() else 0.0
 
-    lib_path = _build_run_lib(force=rebuild)
+    lib_path = _build_run_lib(force=rebuild, verbose=verbose)
 
     need_reload = (
         rebuild
@@ -259,6 +303,7 @@ def run_c_solver(
     output_stage: int | None = None,
     rebuild: bool = False,
     lti_linear_ls_fast: bool | None = None,
+    verbose: bool = False,
 ):
     """Run the C based MHE solver.
 
@@ -285,6 +330,8 @@ def run_c_solver(
     output_stage : int, optional
         Horizon stage whose solution is stored in ``x_hat`` / ``u_hat``. Defaults
         to ``N - 1``. Column ``idx`` corresponds to physical time ``idx + output_stage``.
+    verbose : bool, optional
+        If ``True``, print Acados / ``make`` output when (re)building libraries.
     
     Returns
     -------
@@ -315,7 +362,7 @@ def run_c_solver(
             )
 
     # Setup libraries, functions and types
-    lib = _load_run_lib(rebuild=rebuild)
+    lib = _load_run_lib(rebuild=rebuild, verbose=verbose)
     lib.openmhe_mhe_acados_create_capsule.restype = ctypes.c_void_p
     lib.openmhe_mhe_acados_free_capsule.argtypes = [ctypes.c_void_p]
     lib.openmhe_mhe_init_solver.argtypes = [ctypes.c_void_p]
@@ -332,7 +379,9 @@ def run_c_solver(
         _c_double_p, # yref
         _c_double_p, # x_bar_pre
         _c_double_p, # W0_stage_pre
-        _c_double_p, # pin_vals
+        _c_double_p, # lbu_vals
+        _c_double_p, # ubu_vals
+        _c_double_p, # l1_refs
         _c_int_p, # controlled_idx
         _c_int_p, # u_extract_raw
         _c_int_p, # rw_idx
@@ -378,9 +427,12 @@ def run_c_solver(
     builder = solver._builder
     nw = solver._nw
     
-    # Precompute measured state references
-    yrefs = _precompute_yrefs(builder, y, u, nx_base, nu, nw, n_steps)
+    # Precompute measured state references; exact-L1 rows go to lg/ug instead
+    yrefs, l1_refs = _split_yrefs(
+        solver, _precompute_yrefs(builder, y, u, nx_base, nu, nw, n_steps)
+    )
     ny_stage = yrefs.shape[1]
+    n_l1 = int(getattr(solver, "_n_l1", 0))
 
     u_hat_rm = np.full((n_est, nu), np.nan, order="C")
     u_raw_rm = np.full((n_est, nu), np.nan, order="C")
@@ -400,11 +452,13 @@ def run_c_solver(
     # Convert measurement array to contiguous array
     y_meas = np.ascontiguousarray(y.T, dtype=np.float64)
 
-    # Check for pinned (known) inputs
-    pin_vals = None
-    if solver._pin_u_idx and u is not None:
-        known_inputs = np.asarray(solver._known_inputs, dtype=int)
-        pin_vals = np.ascontiguousarray(u[known_inputs, :].T)
+    # Merged KnownInput + hard-u bound tables (None when n_pin == 0)
+    lbu_vals, ubu_vals = _runtime_input_bounds(solver, u, n_steps)
+    n_pin = 0
+    if lbu_vals is not None:
+        n_pin = int(lbu_vals.shape[1])
+        lbu_vals = np.ascontiguousarray(lbu_vals, dtype=np.float64)
+        ubu_vals = np.ascontiguousarray(ubu_vals, dtype=np.float64)
 
     # Build index arrays for different input regulator types
     rw_idx, rw_col = _index_array(solver._load_state_col)
@@ -433,7 +487,7 @@ def run_c_solver(
         has_arrival=int(has_arrival),
         arrival_off=int(solver._arrival_slice.start) if has_arrival else 0,
         dynamic_arrival=int(dynamic_arrival),
-        n_pin=len(solver._pin_u_idx) if pin_vals is not None else 0,
+        n_pin=n_pin,
         n_u_extract=len(_u_extract_specs(solver)) // 3,
         n_rw=len(rw_idx),
         n_fd=len(fd_idx),
@@ -451,6 +505,7 @@ def run_c_solver(
         ),
         linear_ls=int(getattr(solver, "_linear_ls", solver._cost_mode == "ls")),
         output_stage=out_stage,
+        n_l1=n_l1,
     )
 
     u_meas = None
@@ -480,7 +535,9 @@ def run_c_solver(
             _f64(yrefs).ctypes.data_as(_c_double_p),
             None,
             None,
-            _f64(pin_vals).ctypes.data_as(_c_double_p) if pin_vals is not None else None,
+            _f64(lbu_vals).ctypes.data_as(_c_double_p) if lbu_vals is not None else None,
+            _f64(ubu_vals).ctypes.data_as(_c_double_p) if ubu_vals is not None else None,
+            _f64(l1_refs).ctypes.data_as(_c_double_p) if l1_refs is not None else None,
             _i32(solver._controlled_idx).ctypes.data_as(_c_int_p),
             _u_extract_specs(solver).ctypes.data_as(_c_int_p),
             rw_idx.ctypes.data_as(_c_int_p),

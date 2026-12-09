@@ -105,6 +105,33 @@ static void set_u(
  * OpenMHE keeps the same nx and nu at every shooting stage, so the get_all
  * packing is evenly strided and a single memmove per field is correct.
  */
+static void reset_iterate_to_zero(
+    ocp_nlp_solver *solver,
+    ocp_nlp_in *in,
+    ocp_nlp_out *out,
+    int N,
+    int nx,
+    int nu)
+{
+    /*
+     * A failed QP can leave NaNs in the warm start. The next window then
+     * aborts at iteration 0. Replace the trajectory with zeros first.
+     */
+    double x_traj[(N_HORIZON + 1) * NX];
+    double u_traj[N_HORIZON * NU_OCP];
+    double pi_traj[N_HORIZON * NX];
+    memset(x_traj, 0, (size_t)(N + 1) * (size_t)nx * sizeof(double));
+    memset(u_traj, 0, (size_t)N * (size_t)nu * sizeof(double));
+    memset(pi_traj, 0, (size_t)N * (size_t)nx * sizeof(double));
+    ocp_nlp_set_all(solver, in, out, "x", x_traj);
+    if (N > 0 && nu > 0) {
+        ocp_nlp_set_all(solver, in, out, "u", u_traj);
+    }
+    if (N > 0) {
+        ocp_nlp_set_all(solver, in, out, "pi", pi_traj);
+    }
+}
+
 static void warm_start_shift_bulk(
     ocp_nlp_solver *solver,
     ocp_nlp_in *in,
@@ -133,38 +160,79 @@ static void warm_start_shift_bulk(
     ocp_nlp_set_all(solver, in, out, "pi", pi_traj);
 }
 
-static int pin_changed(
-    const double *pin,
-    const double *cached,
+static int bounds_changed(
+    const double *lbu,
+    const double *ubu,
+    const double *lbu_cached,
+    const double *ubu_cached,
     int n_pin,
     int have_cache)
 {
     if (!have_cache) {
         return 1;
     }
-    return memcmp(pin, cached, (size_t)n_pin * sizeof(double)) != 0;
+    return memcmp(lbu, lbu_cached, (size_t)n_pin * sizeof(double)) != 0
+        || memcmp(ubu, ubu_cached, (size_t)n_pin * sizeof(double)) != 0;
 }
 
-static void set_pin_if_changed(
+static void set_bounds_if_changed(
     ocp_nlp_config *nlp_config,
     ocp_nlp_dims *nlp_dims,
     ocp_nlp_in *nlp_in,
     ocp_nlp_out *nlp_out,
     int stage,
-    const double *pin,
-    double *pin_cache,
+    const double *lbu,
+    const double *ubu,
+    double *lbu_cache,
+    double *ubu_cache,
     int n_pin,
     int *pin_cached)
 {
-    if (!pin_changed(pin, pin_cache, n_pin, *pin_cached)) {
+    if (!bounds_changed(lbu, ubu, lbu_cache, ubu_cache, n_pin, *pin_cached)) {
         return;
     }
     ocp_nlp_constraints_model_set(
-        nlp_config, nlp_dims, nlp_in, nlp_out, stage, "lbu", (void *)pin);
+        nlp_config, nlp_dims, nlp_in, nlp_out, stage, "lbu", (void *)lbu);
     ocp_nlp_constraints_model_set(
-        nlp_config, nlp_dims, nlp_in, nlp_out, stage, "ubu", (void *)pin);
-    memcpy(pin_cache, pin, (size_t)n_pin * sizeof(double));
+        nlp_config, nlp_dims, nlp_in, nlp_out, stage, "ubu", (void *)ubu);
+    memcpy(lbu_cache, lbu, (size_t)n_pin * sizeof(double));
+    memcpy(ubu_cache, ubu, (size_t)n_pin * sizeof(double));
     *pin_cached = 1;
+}
+
+static void arrival_input(
+    double *u_out,
+    int t,
+    int nu,
+    int output_stage,
+    int max_col,
+    const double *u_meas,
+    const double *u_hat,
+    const int *is_unmeasured)
+{
+    /*
+     * Plant arrival filter sees known inputs from ``u_meas``. Unmeasured
+     * channels (random walk, free inputs) are replaced by the causal MHE
+     * estimate at the same physical time: column ``t - output_stage``.
+     * Columns above ``max_col`` have not been solved yet.
+     */
+    memcpy(u_out, u_meas + (size_t)t * (size_t)nu, (size_t)nu * sizeof(double));
+    if (u_hat == NULL) {
+        return;
+    }
+    const int col = t - output_stage;
+    if (col < 0 || col > max_col) {
+        return;
+    }
+    for (int ui = 0; ui < nu; ++ui) {
+        if (!is_unmeasured[ui]) {
+            continue;
+        }
+        const double v = u_hat[(size_t)col * (size_t)nu + (size_t)ui];
+        if (!ISNAN(v)) {
+            u_out[ui] = v;
+        }
+    }
 }
 
 static double u_value_at_lag(
@@ -331,9 +399,13 @@ static void openmhe_profile_add_acados(
  * Solve one sliding-window NLP.
  *
  * Fast path (``openmhe_mhe_solve_lti_fast``) is attempted from window 1 onward
- * when ``use_fast`` is set and either the condensed LHS is valid or dynamic
- * arrival requires a stage-0 Hessian refresh.  On failure, ``use_fast`` is
- * cleared and subsequent windows use the full Acados solve.
+ * when ``use_fast`` is set and either the condensed LHS is valid, dynamic
+ * arrival requires a stage-0 Hessian refresh, or the LHS is never reused.
+ * With exact-L1 slack rows (``cfg->n_l1 > 0``) the interior-point QP changes
+ * its factorisation every iteration, so only the vector-only assembly is kept
+ * (skipping constant Jacobians / Hessians) and the QP is solved in full.
+ * On failure, ``use_fast`` is cleared and subsequent windows use the full
+ * Acados solve.
  */
 static int openmhe_mhe_solve_window(
     openmhe_mhe_solver_capsule *capsule,
@@ -343,11 +415,15 @@ static int openmhe_mhe_solve_window(
     int *lhs_valid,
     int *use_fast)
 {
+    const int reuse_lhs = cfg->n_l1 == 0;
     if (*use_fast && window_idx > 0
-        && (*lhs_valid || cfg->dynamic_arrival)) {
+        && (*lhs_valid || cfg->dynamic_arrival || !reuse_lhs)) {
         const int stage0_hess = cfg->dynamic_arrival;
         const int status = openmhe_mhe_solve_lti_fast(
             capsule, stage0_hess, lhs_valid);
+        if (!reuse_lhs) {
+            *lhs_valid = 0;
+        }
         if (status == 0) {
             return 0;
         }
@@ -355,7 +431,7 @@ static int openmhe_mhe_solve_window(
     }
 
     const int status = openmhe_mhe_acados_solve(capsule);
-    if (status == 0 && *use_fast) {
+    if (status == 0 && *use_fast && reuse_lhs) {
         ocp_nlp_sqp_rti_memory *rti_mem = nlp_solver->mem;
         ocp_nlp_sqp_rti_opts *rti_opts = openmhe_mhe_acados_get_nlp_opts(capsule);
         ocp_nlp_sqp_rti_workspace *rti_work = nlp_solver->work;
@@ -374,7 +450,9 @@ int openmhe_mhe_run_sliding(
     const double *yrefs,
     const double *x_bar_pre,
     const double *W0_stage_pre,
-    const double *pin_vals,
+    const double *lbu_vals,
+    const double *ubu_vals,
+    const double *l1_refs,
     const int *controlled_idx,
     const int *u_extract_raw,
     const int *rw_idx,
@@ -406,6 +484,7 @@ int openmhe_mhe_run_sliding(
     const int ny0 = cfg->ny0;
     const int n_arrival = cfg->n_arrival;
     const int n_pin = cfg->n_pin;
+    const int n_l1 = cfg->n_l1;
     const int n_est = n_steps - N;
 
     if (n_est <= 0 || capsule == NULL) {
@@ -447,12 +526,16 @@ int openmhe_mhe_run_sliding(
     double x_prior[NX];
     double x_end[NX];
     double u_full[NU_OCP];
+    double u_filt[OPENMHE_MAX_NU_PHY];
     double yref0[NY0];
-    double pin_cache[N_HORIZON][OPENMHE_MAX_PIN];
+    double lbu_cache[N_HORIZON][OPENMHE_MAX_PIN];
+    double ubu_cache[N_HORIZON][OPENMHE_MAX_PIN];
     int pin_cached[N_HORIZON];
 
     const double *yref_win = yrefs;
-    const double *pin_win = pin_vals;
+    const double *lbu_win = lbu_vals;
+    const double *ubu_win = ubu_vals;
+    const double *l1_win = l1_refs;
 
     memset(x_prior, 0, (size_t)NX * sizeof(double));
     memset(pin_cached, 0, sizeof(pin_cached));
@@ -527,7 +610,13 @@ int openmhe_mhe_run_sliding(
 
         if (filter_live && u_meas != NULL) {
             /* Prior at t=idx before y[idx] enters the filter (matches Python). */
-            const double *u_t = u_meas + (size_t)idx * (size_t)filter_setup->nu;
+            const double *u_t = u_meas + (size_t)idx * (size_t)nu;
+            if (cfg->n_unmeasured > 0) {
+                arrival_input(
+                    u_filt, idx, nu, out_stage, idx - 1, u_meas, u_hat_raw,
+                    is_unmeasured);
+                u_t = u_filt;
+            }
             openmhe_filter_prior(&filter_st, u_t, x_bar_live, P_prior);
             x_bar_win = x_bar_live;
         } else if (x_bar_pre != NULL) {
@@ -559,11 +648,20 @@ int openmhe_mhe_run_sliding(
         for (int j = 0; j < N; ++j) {
             const double *yref_j = yref_win + (size_t)j * (size_t)ny_stage;
 
-            if (n_pin > 0 && pin_win != NULL) {
-                const double *pin = pin_win + (size_t)j * (size_t)n_pin;
-                set_pin_if_changed(
-                    nlp_config, nlp_dims, nlp_in, nlp_out, j, pin, pin_cache[j],
-                    n_pin, &pin_cached[j]);
+            if (n_pin > 0 && lbu_win != NULL && ubu_win != NULL) {
+                const double *lbu = lbu_win + (size_t)j * (size_t)n_pin;
+                const double *ubu = ubu_win + (size_t)j * (size_t)n_pin;
+                set_bounds_if_changed(
+                    nlp_config, nlp_dims, nlp_in, nlp_out, j, lbu, ubu,
+                    lbu_cache[j], ubu_cache[j], n_pin, &pin_cached[j]);
+            }
+
+            if (n_l1 > 0 && l1_win != NULL) {
+                const double *ref = l1_win + (size_t)j * (size_t)n_l1;
+                ocp_nlp_constraints_model_set(
+                    nlp_config, nlp_dims, nlp_in, nlp_out, j, "lg", (void *)ref);
+                ocp_nlp_constraints_model_set(
+                    nlp_config, nlp_dims, nlp_in, nlp_out, j, "ug", (void *)ref);
             }
 
             if (j == 0 && cfg->has_arrival) {
@@ -612,19 +710,49 @@ int openmhe_mhe_run_sliding(
         openmhe_profile_add(&prof.solve, &_omhe_ta, &_omhe_tb);
         if (status != 0) {
             /*
+             * A failed QP can store NaNs in the warm start, and every later
+             * window then dies at iteration 0. Clear that iterate and try
+             * this same window once more from zeros.
+             */
+            lhs_valid = 0;
+            reset_iterate_to_zero(
+                nlp_solver, nlp_in, nlp_out, N, nx, nu_ocp);
+            OPENMHE_PROF_NOW(&_omhe_ta);
+            status = openmhe_mhe_solve_window(
+                capsule, nlp_solver, cfg, idx, &lhs_valid, &use_fast);
+            openmhe_profile_add_acados(&prof, nlp_solver);
+            OPENMHE_PROF_NOW(&_omhe_tb);
+            openmhe_profile_add(&prof.solve, &_omhe_ta, &_omhe_tb);
+        }
+        if (status != 0) {
+            lhs_valid = 0;
+            reset_iterate_to_zero(
+                nlp_solver, nlp_in, nlp_out, N, nx, nu_ocp);
+            /*
              * Advance the filter even when the NLP fails so the next window's
              * prior stays aligned with Python ``window_prior(idx+1, …)``.
              */
             if (filter_live && y_meas != NULL && u_meas != NULL) {
                 const double *y_t =
                     y_meas + (size_t)idx * (size_t)filter_setup->ny;
-                const double *u_t =
-                    u_meas + (size_t)idx * (size_t)filter_setup->nu;
+                const double *u_t = u_meas + (size_t)idx * (size_t)nu;
+                if (cfg->n_unmeasured > 0) {
+                    arrival_input(
+                        u_filt, idx, nu, out_stage, idx, u_meas, u_hat_raw,
+                        is_unmeasured);
+                    u_t = u_filt;
+                }
                 openmhe_filter_assimilate(&filter_st, y_t, u_t);
             }
             yref_win += ny_stage;
-            if (pin_win != NULL) {
-                pin_win += n_pin;
+            if (l1_win != NULL) {
+                l1_win += n_l1;
+            }
+            if (lbu_win != NULL) {
+                lbu_win += n_pin;
+            }
+            if (ubu_win != NULL) {
+                ubu_win += n_pin;
             }
             continue;
         }
@@ -655,13 +783,25 @@ int openmhe_mhe_run_sliding(
         if (filter_live && y_meas != NULL && u_meas != NULL) {
             /* Assimilate y[idx] after this window (posterior ← idx). */
             const double *y_t = y_meas + (size_t)idx * (size_t)filter_setup->ny;
-            const double *u_t = u_meas + (size_t)idx * (size_t)filter_setup->nu;
+            const double *u_t = u_meas + (size_t)idx * (size_t)nu;
+            if (cfg->n_unmeasured > 0) {
+                arrival_input(
+                    u_filt, idx, nu, out_stage, idx, u_meas, u_hat_raw,
+                    is_unmeasured);
+                u_t = u_filt;
+            }
             openmhe_filter_assimilate(&filter_st, y_t, u_t);
         }
 
         yref_win += ny_stage;
-        if (pin_win != NULL) {
-            pin_win += n_pin;
+        if (l1_win != NULL) {
+            l1_win += n_l1;
+        }
+        if (lbu_win != NULL) {
+            lbu_win += n_pin;
+        }
+        if (ubu_win != NULL) {
+            ubu_win += n_pin;
         }
     }
 

@@ -34,7 +34,7 @@ typedef struct {
     int has_arrival;
     int arrival_off;     /* row offset of arrival block inside stage-0 ``yref`` */
     int dynamic_arrival; /* 1 when stage-0 ``W`` changes each window (EKF/UKF) */
-    int n_pin;
+    int n_pin; /* length of idxbu / per-stage lbu,ubu (KnownInput + hard u) */
     int n_u_extract;
     int n_rw;
     int n_fd;
@@ -46,6 +46,8 @@ typedef struct {
     int linear_ls;
     /** Horizon stage written to ``x_hat`` / ``u_hat`` (default ``N - 1`` when < 0). */
     int output_stage;
+    /** Exact-L1 slack rows per stage (soft general constraints ``lg = ug = ref``). */
+    int n_l1;
 } openmhe_run_config_t;
 
 /**
@@ -94,6 +96,12 @@ int openmhe_mhe_free_solver(openmhe_mhe_solver_capsule *capsule);
  * ``x_bar_pre``: ``(n_est, nx_base)`` row-major arrival mean, or NULL.
  * ``W0_stage_pre``: ``(n_est, ny0, ny0)`` Fortran stage-0 weights for dynamic
  * arrival, or NULL (legacy; unused when ``filter_setup`` is set).
+ * ``lbu_vals`` / ``ubu_vals``: ``(n_steps, n_pin)`` row-major merged input
+ * bounds (KnownInput pins + static hard ``u`` limits), or NULL when ``n_pin``
+ * is 0.  State / RandomWalk hard bounds are compile-time OCP constraints.
+ * ``l1_refs``: ``(n_steps, n_l1)`` row-major references for the exact-L1
+ * rows, written to ``lg`` and ``ug`` per stage, or NULL when they are all zero
+ * (the build-time ``lg = ug = 0`` then stays in place).
  * ``y_meas``: ``(n_steps, ny)`` row-major raw measurements for the in-C filter,
  * or NULL when ``filter_setup`` is NULL.
  * ``filter_setup``: live EKF/UKF arrival configuration, or NULL.
@@ -104,7 +112,9 @@ int openmhe_mhe_run_sliding(
     const double *yrefs,
     const double *x_bar_pre,
     const double *W0_stage_pre,
-    const double *pin_vals,
+    const double *lbu_vals,
+    const double *ubu_vals,
+    const double *l1_refs,
     const int *controlled_idx,
     const int *u_extract,
     const int *rw_idx,

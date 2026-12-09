@@ -1,10 +1,7 @@
+-std=c99
 -Iinclude
 -I../../c_generated_code
 -I/home/aksel/Code/acados/include
 -I/home/aksel/Code/acados/include/acados
 -I/home/aksel/Code/acados/include/blasfeo/include
 -I/home/aksel/Code/acados/include/hpipm/include
--DTARGET_X64_INTEL_HASWELL
--O3
--march=native
--ffast-math

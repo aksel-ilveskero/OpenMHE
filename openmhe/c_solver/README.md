@@ -23,7 +23,7 @@ If you see a **dimension mismatch** (`status -3` / stale `libopenmhe_mhe_run.so`
 
 | Path | Role |
 |------|------|
-| `src/run_loop.c` | Sliding-window driver: yref/pin setup, warm-start shift, per-window solve dispatch |
+| `src/run_loop.c` | Sliding-window driver: yref/pin setup, exact-L1 `lg`/`ug` references, warm-start shift, per-window solve dispatch |
 | `include/run_loop.h` | Public API for the sliding-window driver |
 | `src/lti_fast.c` / `include/lti_fast.h` | LTI + `LINEAR_LS` vector-only SQP-RTI step |
 | `include/profile.h` | Optional per-window timing (`OPENMHE_PROFILE=1`) |
@@ -87,7 +87,8 @@ Window k>0 (fast):  openmhe_mhe_solve_lti_fast  →  vectors only  →  solve_qp
 
 `openmhe_mhe_solve_lti_fast` (`lti_fast.c`):
 
-1. `update_qp_matrices` on dynamics, cost, constraints (still needed for `KnownInput` pins and changing `yref`).
+1. Dynamics: defect only (`compute_fun`); the constant Jacobian stays in `qp_in` from the last full solve. `update_qp_matrices` on cost and constraints (still needed for `KnownInput` pins, changing `yref` and exact-L1 `lg`/`ug`).
+   With exact-L1 rows (`n_l1 > 0`) the condensed LHS is never reused: steps 1–3 run, then a full QP solve.
 2. Skip cost Hessians except stage 0 when dynamic arrival updates `W0`.
 3. Levenberg–Marquardt term, `ocp_nlp_approximate_qp_vectors_sqp`, QP solve with reused LHS.
 4. RTI globalization.
@@ -144,7 +145,7 @@ make -C openmhe/c_solver test
 
 The hot loop allocates workspace on the stack from generated dimensions (`NY0`, `NX`, `N`, …). Warm-start shifting uses `ocp_nlp_get_all` / `memmove` / `ocp_nlp_set_all` on dense buffers sized `(N+1)*NX` and `N*NU`. Large horizons or arrival costs (e.g. `NY0` in the hundreds) can require increasing the thread stack limit (`ulimit -s unlimited`).
 
-Known-input bounds (`lbu`/`ubu`) are applied only when the pinned values change at that stage.
+Known-input pins and hard controlled-input bounds (`lbu`/`ubu`) are applied only when the bound values change at that stage. Plant state / RandomWalk hard bounds are fixed in the generated OCP.
 
 All shooting stages share the same `nx` and `nu` (standard for our MHE models), which is what the bulk warm-start `memmove` relies on.
 

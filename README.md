@@ -5,7 +5,7 @@ Moving horizon estimation (MHE) on [Acados](https://docs.acados.org/) with compo
 ## Features
 
 - **Composable objectives** — stack `MeasurementTerm`, `ProcessTerm`, `KnownInput`, `InputTrackingTerm`, and regulators in an `ObjectiveBuilder`
-- **Robust penalties** — L2 (fast `LINEAR_LS`), L1, Huber, and dead-zone ( `CONVEX_OVER_NONLINEAR` )
+- **Robust penalties** — L2 (fast `LINEAR_LS`), exact L1 (soft-constraint slacks, still a QP), Huber, and dead-zone ( `CONVEX_OVER_NONLINEAR` )
 - **Unknown inputs** — `InputRandomWalk` (smooth augmented state), input regulators (FD/SD), or `UnknownInput` (free OCP control, no penalty)
 - **Dynamic arrival cost** — `EKFArrivalCost` / `UKFArrivalCost` with time-varying stage-0 weights; computed incrementally in the C driver (and in Python via `run_solver`)
 - **LTI fast solve** — for all-L2 linear problems, `run_c_solver` reuses condensed QP factors after the first window (~25% faster RTI on shaft-line demos; requires `SQP_RTI`)
@@ -92,14 +92,14 @@ u_hat, x_hat = mhe.run_c_solver(
 
 Same outputs as `run_solver`. Dynamic `EKFArrivalCost` and LTI `UKFArrivalCost` run an incremental filter inside the C loop (no Python pre-pass). Rebuild after horizon or dimension changes (`rebuild=True` or `make -C openmhe/c_solver clean all`). Restart the Jupyter kernel if ctypes keeps a stale `.so` after codegen changes.
 
-**LTI fast path** (default when every term uses `L2Penalty`):
+**LTI fast path** (default for `LINEAR_LS` builds, including exact `L1Penalty()` rows):
 
 | Window | What happens |
 |--------|----------------|
 | 0 | Full SQP-RTI solve; condensed QP left-hand side is factorised |
-| 1… | Vector-only update + QP solve with reused factors |
+| 1… | Vector-only update (dynamics defect only, no Jacobians or Hessians) + QP solve with reused factors; with exact-L1 rows the QP is solved in full (no factor reuse) |
 
-Requires `nlp_solver_type='SQP_RTI'`. With `SQP` or robust (`CONL`) penalties, OpenMHE warns and uses a full solve every window. Dynamic `EKFArrivalCost` refreshes the stage-0 Hessian each window but still skips Hessians on later stages.
+Requires `nlp_solver_type='SQP_RTI'`. With `SQP` or robust (`CONL`) penalties, OpenMHE warns and uses a full solve every window; with exact `L1Penalty()` rows the vector-only assembly is kept (~10% faster on the shaft-line bench) but the QP is re-factorised each window, since the slack inequalities change it. Dynamic `EKFArrivalCost` refreshes the stage-0 Hessian each window but still skips Hessians on later stages.
 
 Details, profiling, and C source map: [openmhe/c_solver/README.md](openmhe/c_solver/README.md).
 
@@ -132,6 +132,17 @@ Every column of `B` (each input index `0 … nu-1`) must be assigned **exactly o
 | Unknown / free | `UnknownInput([i])` | OCP control with **no** cost term; optimizer chooses `u` from dynamics + measurements only |
 
 Typical shaft line: `KnownInput([0])` or strong `InputTrackingTerm` on motor; `InputRandomWalk([1])` on load for a smooth estimate, or `UnknownInput([1])` when you want no increment penalty.
+
+**Hard bounds:** attach one `HardBounds` via `obj.add(...)`:
+
+```python
+bounds = mhe.HardBounds()
+bounds.set_u_bounds(indices=[1], lower=0.0)   # plant input index
+bounds.set_x_bounds(indices=[0], lower=-1.0, upper=1.0)  # plant state
+obj.add(bounds)
+```
+
+Plant-index `set_u_bounds` applies to free/controlled Acados inputs as `lbu`/`ubu`, or to `InputRandomWalk` channels as `lbx`/`ubx` on the RW state. Omit `lower` or `upper` for a one-sided bound. Cannot combine with `KnownInput` on the same channel.
 
 **NoiseWeight:** `cov` is variance; stored weight is `1/cov` (smaller `cov` → stronger penalty). `1e-8` is very strong tracking, not “no penalty”.
 
@@ -195,7 +206,9 @@ pip install pytest
 pytest tests/ -q
 ```
 
-Parity and partition coverage: `tests/test_c_runner_parity.py` (C vs Python, EKF/UKF arrival), `tests/test_input_partition.py` (`UnknownInput`, overlap rules).
+Parity and partition coverage: `tests/test_c_runner_parity.py` (C vs Python, EKF/UKF arrival), `tests/test_input_partition.py` (`UnknownInput`, overlap rules), `tests/test_l1_slack.py` (exact L1 against an independent SciPy solve, C vs Python).
+
+All generated solvers share the `openmhe_mhe` library name. Before building a differently shaped problem in the same process, drop old solver objects and call `mhe.unload_c_libs()` (the C driver keeps the OCP library loaded `RTLD_GLOBAL`); `tests/conftest.py` does this after every test.
 
 ## Project layout
 
@@ -233,7 +246,7 @@ Add `mhe_json/`, `c_generated_code/`, and local `*.png` to `.gitignore` before p
 | Term | Role |
 |------|------|
 | `MeasurementTerm` | Weighted LS: measurements vs `C x + D u` |
-| `ProcessTerm` | Penalty on process noise `w` in `x_{k+1} = A x_k + B u_k + w_k` |
+| `ProcessTerm` | Penalty on process noise `w` in `x_{k+1} = A x_k + B u_k + G w_k`; `G` defaults to the identity (zero `cov` entries drop channels) or is passed as `ProcessTerm(..., G=...)` with `weight.dim = G.shape[1]`, e.g. physical noise channels of a modally reduced model |
 | `KnownInput` | Known input fixed from `u` in `run_solver` (no cost row) |
 | `UnknownInput` | Unknown input as OCP control; no penalty (free `u` each stage) |
 | `InputTrackingTerm` | Soft tracking (`reference="measured"`, `"zero"`, or scalar) |
@@ -248,11 +261,18 @@ Add `mhe_json/`, `c_generated_code/`, and local `*.png` to `.gitignore` before p
 | Penalty | Cost on residual `r` | Acados mode |
 |---------|------------------------|-------------|
 | `L2Penalty` | `0.5 rᵀ W r` | `LINEAR_LS` when **all** terms use L2 |
-| `L1Penalty` | `Σ wᵢ \|rᵢ\|` (optional smoothed `ε`) | `CONVEX_OVER_NONLINEAR` |
+| `L1Penalty()` | `Σ wᵢ \|rᵢ\|`, exact | Soft general constraints; rest of the cost unchanged |
+| `L1Penalty(epsilon=ε)` | `Σ wᵢ √(rᵢ² + ε²)` | `CONVEX_OVER_NONLINEAR` |
 | `HuberPenalty` | Element-wise Huber with `delta` | `CONVEX_OVER_NONLINEAR` |
 | `DeadzonePenalty` | Zero inside zone, quadratic outside | `CONVEX_OVER_NONLINEAR` |
 
-Mixed L2 + robust terms use **CONVEX_OVER_NONLINEAR**. Solver JSON files are prefixed `mhe_ls_` or `mhe_conl_`. Nonlinear penalties require **diagonal** `NoiseWeight` blocks.
+Mixed L2 + robust terms use **CONVEX_OVER_NONLINEAR**. Solver JSON files are prefixed `mhe_ls_` or `mhe_conl_` (`_l1` appended when exact-L1 rows exist). Nonlinear penalties require **diagonal** `NoiseWeight` blocks.
+
+**Exact L1.** `L1Penalty()` (ε = 0) removes the term's rows from the stage cost and adds them as soft general constraints `lg ≤ C x + D u ≤ ug` with `lg = ug = ref` and linear slack weights `zl = zu = w`, so each stage pays `w·|r|` exactly. With an LTI model the window stays a convex QP: one SQP-RTI step solves it, other terms keep `LINEAR_LS`, and dynamic `EKFArrivalCost` / `UKFArrivalCost` still work. Per-stage references (measurement or tracking L1) are written to `lg`/`ug` by `run_solver` and `run_c_solver`. The LTI fast path is disabled (the QP has inequalities) and HPIPM defaults to `hpipm_mode="SPEED"` (override with `build_mhe_solver(..., hpipm_mode=...)`); `SPEED_ABS` stops the interior-point iterations too early for these problems.
+
+The smoothed form (ε > 0) has Gauss-Newton curvature `w ε² / (r² + ε²)^{3/2}`, which vanishes for `|r| ≫ ε`; under RTI it can lose all curvature in the regulated directions and diverge, so prefer the exact form.
+
+Robust measurement penalties only bound an outlier's influence when the reported stage has look-ahead (`output_stage < N - 1`): at the newest stage there is no redundant data to outvote a single sample.
 
 ## Export to LaTeX
 

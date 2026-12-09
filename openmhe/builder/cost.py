@@ -37,9 +37,62 @@ def validate_term_penalties(builder: ObjectiveBuilder) -> None:
         _term_penalty(term)
 
 
-def stack_weights(builder: ObjectiveBuilder) -> np.ndarray:
-    """Block-diagonal stack of per-term inverse-covariance matrices."""
-    blocks = [term.weight.W for term in cost_terms(builder)]
+def uses_slack(term) -> bool:
+    """True if the term's rows are exact-L1 soft constraints, not stage-cost rows."""
+    return bool(getattr(_term_penalty(term), "uses_slack", False))
+
+
+def stage_cost_terms(builder: ObjectiveBuilder) -> list:
+    """Cost terms that keep rows in the Acados stage cost (``yref`` / ``W``)."""
+    return [t for t in cost_terms(builder) if not uses_slack(t)]
+
+
+def slack_row_mask(builder: ObjectiveBuilder) -> np.ndarray:
+    """Boolean mask over the full residual stack; True for exact-L1 slack rows."""
+    return np.concatenate(
+        [np.full(t.weight.dim, uses_slack(t)) for t in cost_terms(builder)]
+    ).astype(bool)
+
+
+def slack_weights(builder: ObjectiveBuilder) -> np.ndarray:
+    """Per-row L1 weights for the slack rows (stacked in residual order)."""
+    parts = [
+        np.diag(np.asarray(t.weight.W, dtype=float))
+        for t in cost_terms(builder)
+        if uses_slack(t)
+    ]
+    return np.concatenate(parts) if parts else np.zeros(0)
+
+
+def build_slack_l1_constraints(
+    ocp: AcadosOcp, Vx_l1: np.ndarray, Vu_l1: np.ndarray, w_l1: np.ndarray
+) -> None:
+    """Exact L1 rows as soft general constraints ``lg <= C x + D u <= ug``.
+
+    ``lg = ug`` holds the per-stage reference (set at runtime); both slacks
+    get the linear cost ``w`` and no quadratic term, so the stage contributes
+    ``w * |C x + D u - ref|``.  Acados applies general constraints on stages
+    ``0 .. N-1``, matching the stage-cost rows.
+    """
+    n_l1 = Vx_l1.shape[0]
+    ocp.constraints.C = Vx_l1
+    ocp.constraints.D = Vu_l1
+    ocp.constraints.lg = np.zeros(n_l1)
+    ocp.constraints.ug = np.zeros(n_l1)
+    ocp.constraints.idxsg = np.arange(n_l1)
+    ocp.cost.zl = w_l1.copy()
+    ocp.cost.zu = w_l1.copy()
+    ocp.cost.Zl = np.zeros(n_l1)
+    ocp.cost.Zu = np.zeros(n_l1)
+
+
+def stack_weights(builder: ObjectiveBuilder, include_slack: bool = True) -> np.ndarray:
+    """Block-diagonal stack of per-term inverse-covariance matrices.
+
+    ``include_slack=False`` keeps only rows that stay in the stage cost.
+    """
+    terms = cost_terms(builder) if include_slack else stage_cost_terms(builder)
+    blocks = [term.weight.W for term in terms]
     if not blocks:
         raise ValueError("ObjectiveBuilder must contain at least one term.")
     n = sum(b.shape[0] for b in blocks)
@@ -53,10 +106,10 @@ def stack_weights(builder: ObjectiveBuilder) -> np.ndarray:
 
 
 def build_psi_expr(builder: ObjectiveBuilder, r: ca.SX) -> ca.SX:
-    """Sum per-term outer penalties on residual slice ``r``."""
+    """Sum per-term outer penalties on residual slice ``r`` (stage-cost rows only)."""
     expr = ca.SX(0)
     row = 0
-    for term in cost_terms(builder):
+    for term in stage_cost_terms(builder):
         d = term.weight.dim
         expr += _term_penalty(term).psi_contribution(r[row : row + d], term.weight.W)
         row += d
@@ -86,7 +139,7 @@ def build_linear_ls_cost(
     ocp.cost.cost_type_e = "LINEAR_LS"
     ocp.cost.Vx = Vx
     ocp.cost.Vu = Vu
-    ocp.cost.W = stack_weights(builder)
+    ocp.cost.W = stack_weights(builder, include_slack=False)
     ocp.cost.yref = np.zeros(n_residual)
 
     if P_arrival is not None:

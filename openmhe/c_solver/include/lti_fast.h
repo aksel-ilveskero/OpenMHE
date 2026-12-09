@@ -13,7 +13,6 @@
 #define OPENMHE_LTI_FAST_H_
 
 #include "acados_solver_openmhe_mhe.h"
-#include "run_loop.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,10 +29,10 @@ int openmhe_mhe_is_linear_ls_plan(openmhe_mhe_solver_capsule *capsule);
 /**
  * One SQP-RTI iteration with vector-only QP assembly.
  *
- * Skips dynamics Jacobians and stage Hessians (except stage 0 when
- * ``stage0_full_hess`` is set).  Still runs ``update_qp_matrices`` on dynamics,
- * costs, and constraints so that ``KnownInput`` pins and changing references
- * propagate into the QP right-hand side.
+ * Skips dynamics Jacobians (only the defect is evaluated) and stage Hessians
+ * (except stage 0 when ``stage0_full_hess`` is set).  Still runs
+ * ``update_qp_matrices`` on costs and constraints so that ``KnownInput`` pins
+ * and changing references propagate into the QP right-hand side.
  *
  * Parameters
  * ----------

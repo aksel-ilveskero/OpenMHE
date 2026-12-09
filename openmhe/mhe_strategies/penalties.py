@@ -123,6 +123,12 @@ class BasePenalty(ABC):
     def psi_contribution(self, r: ca.SX, W_block: np.ndarray) -> ca.SX:
         """Scalar CasADi cost for one term's residual block."""
 
+    @property
+    def uses_slack(self) -> bool:
+        """If True, the residual rows become soft equality constraints whose
+        slacks carry an exact L1 cost (no stage-cost rows)."""
+        return False
+
 
 def _quadratic_form(r: ca.SX, W_block: np.ndarray) -> ca.SX:
     """Scalar ``0.5 * r.T @ W @ r`` (CasADi; avoids deprecated/missing ``bilinear``)."""
@@ -153,14 +159,26 @@ class L2Penalty(BasePenalty):
 
 
 class L1Penalty(BasePenalty):
-    """L1 (absolute value) penalty on each residual component."""
+    """L1 (absolute value) penalty on each residual component.
+
+    With ``epsilon == 0`` (default) the penalty is exact: each residual row
+    ``r_i`` becomes a soft equality constraint ``r_i = 0`` whose slacks carry
+    the linear cost ``w_i * (s_l + s_u) = w_i * |r_i|``.  For an LTI model the
+    window problem stays a convex QP that HPIPM solves in one RTI step, and the
+    remaining terms keep ``LINEAR_LS``.
+
+    With ``epsilon > 0`` the smoothed ``sqrt(r_i^2 + epsilon^2)`` is used via
+    ``CONVEX_OVER_NONLINEAR``.  Its Gauss-Newton curvature vanishes for
+    ``|r_i| >> epsilon``, so RTI can become ill-conditioned.
+    """
 
     def __init__(self, epsilon: float = 0.0):
         """
         Parameters
         ----------
         epsilon : float
-            If ``> 0``, use smoothed ``sqrt(r_i^2 + epsilon^2)`` instead of ``|r_i|``.
+            If ``> 0``, use smoothed ``sqrt(r_i^2 + epsilon^2)`` instead of the
+            exact slack formulation of ``|r_i|``.
         """
         if epsilon < 0:
             raise ValueError("epsilon must be non-negative.")
@@ -168,8 +186,13 @@ class L1Penalty(BasePenalty):
 
     @property
     def requires_nonlinear_cost(self) -> bool:
-        """L1 always uses CONVEX_OVER_NONLINEAR."""
-        return True
+        """Only the smoothed variant uses CONVEX_OVER_NONLINEAR."""
+        return self.epsilon > 0
+
+    @property
+    def uses_slack(self) -> bool:
+        """Exact L1 (``epsilon == 0``) uses soft-constraint slacks."""
+        return self.epsilon == 0
 
     def psi_contribution(self, r: ca.SX, W_block: np.ndarray) -> ca.SX:
         """Weighted sum of absolute (or smoothed) residual components."""
@@ -275,21 +298,29 @@ class ObjectiveBuilder:
         """Start with an empty list of cost terms."""
         self.terms = []
         self.arrival_cost = None
+        self.hard_bounds = None
 
     def add(self, term):
-        """Append a cost term or arrival-cost strategy.
+        """Append a cost term, arrival-cost strategy, or hard bounds.
 
         Pass a :class:`~openmhe.BaseArrivalCost` subclass
         (:class:`~openmhe.SteadyStateArrivalCost`, :class:`~openmhe.EKFArrivalCost`,
         :class:`~openmhe.UKFArrivalCost`) to attach the window arrival cost.
-        At most one arrival cost is allowed per objective.
+        Pass :class:`~openmhe.HardBounds` for plant state/input box constraints.
+        At most one arrival cost and one :class:`~openmhe.HardBounds` are allowed.
         """
         from openmhe.mhe_strategies.arrival_cost import BaseArrivalCost
+        from openmhe.mhe_strategies.constraints import HardBounds
 
         if isinstance(term, BaseArrivalCost):
             if self.arrival_cost is not None:
                 raise ValueError("ObjectiveBuilder accepts at most one arrival cost.")
             self.arrival_cost = term
+            return
+        if isinstance(term, HardBounds):
+            if self.hard_bounds is not None:
+                raise ValueError("ObjectiveBuilder accepts at most one HardBounds.")
+            self.hard_bounds = term
             return
         self.terms.append(term)
 
@@ -320,14 +351,38 @@ class MeasurementTerm:
 
 
 class ProcessTerm:
-    """Penalty on process noise ``w`` in ``x_{k+1} = A x_k + B u_k + w_k``."""
+    """Penalty on process noise ``w`` in ``x_{k+1} = A x_k + B u_k + G w_k``.
 
-    def __init__(self, penalty: BasePenalty, weight: NoiseWeight):
+    Without ``G`` the noise enters every plant state (``G = I``; zero ``cov``
+    entries drop channels).  With ``G`` of shape ``(nx_plant, nw)`` the noise
+    has ``nw`` channels mapped into the states, e.g. physical noise inputs of a
+    modally reduced model; ``weight`` then has ``dim = nw`` and must be
+    diagonal with positive entries.
+    """
+
+    def __init__(
+        self,
+        penalty: BasePenalty,
+        weight: NoiseWeight,
+        G: np.ndarray | None = None,
+    ):
         """Combine outer ``penalty`` with process-noise inverse-covariance ``weight``."""
         if not isinstance(penalty, BasePenalty):
             raise TypeError("penalty must be a BasePenalty instance.")
         self.penalty = penalty
         self.weight = weight
+        self.G = None
+        if G is not None:
+            G = np.asarray(G, dtype=float)
+            if G.ndim != 2 or G.shape[1] != weight.dim:
+                raise ValueError(
+                    f"G must have shape (nx, {weight.dim}) to match the weight; "
+                    f"got {G.shape}."
+                )
+            W = np.asarray(weight.W, dtype=float)
+            if np.any(np.abs(W - np.diag(np.diag(W))) > 0) or np.any(np.diag(W) <= 0):
+                raise ValueError("ProcessTerm with G needs a diagonal, positive weight.")
+            self.G = G
         self.target_type = "PROCESS"
 
 

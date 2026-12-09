@@ -1,5 +1,6 @@
 """Build and run Acados sliding-window MHE solvers from :class:`~openmhe.ObjectiveBuilder`."""
 
+import hashlib
 import os
 import warnings
 from dataclasses import dataclass
@@ -23,8 +24,11 @@ from openmhe.paths import get_codegen_dir, mhe_json_path
 from openmhe.builder.cost import (
     build_conl_cost,
     build_linear_ls_cost,
+    build_slack_l1_constraints,
     cost_mode_tag,
     needs_conl,
+    slack_row_mask,
+    slack_weights,
     stack_weights,
     validate_term_penalties,
 )
@@ -43,6 +47,134 @@ from openmhe.builder.input_regs import (
     validate_input_models,
     validate_input_partition,
 )
+from openmhe.mhe_strategies.constraints import HardBounds
+
+
+def _apply_hard_bounds(
+    ocp: AcadosOcp,
+    hard_bounds: HardBounds | None,
+    *,
+    nx_base: int,
+    nu: int,
+    controlled_idx: list[int],
+    col_rw: dict[int, int],
+    known_inputs: list[int],
+    pin_u_idx: list[int],
+) -> tuple[list[int], np.ndarray, np.ndarray, list[int]]:
+    """Merge KnownInput pins with HardBounds into Acados box constraints.
+
+    Returns
+    -------
+    idxbu
+        OCP control indices with input bounds (pins ∪ hard controlled-u).
+    lbu_template, ubu_template
+        Length-``nbu`` templates; pin slots are placeholders (0), hard slots
+        hold static limits.
+    pin_slots
+        Positions inside ``idxbu`` that correspond to KnownInput pins (same
+        order as ``pin_u_idx``).
+    """
+    x_lb: dict[int, float] = {}
+    x_ub: dict[int, float] = {}
+    hard_u_ocp: dict[int, tuple[float, float]] = {}
+
+    if hard_bounds is not None:
+        for xi, (lo, hi) in hard_bounds.resolved_x().items():
+            if not (0 <= xi < nx_base):
+                raise ValueError(
+                    f"State bound index {xi} out of range [0, {nx_base - 1}]."
+                )
+            x_lb[xi] = lo
+            x_ub[xi] = hi
+
+        known_set = set(known_inputs)
+        for ui, (lo, hi) in hard_bounds.resolved_u().items():
+            if not (0 <= ui < nu):
+                raise ValueError(
+                    f"Input bound index {ui} out of range [0, {nu - 1}]."
+                )
+            if ui in known_set:
+                raise ValueError(
+                    f"HardBounds on input {ui} conflicts with KnownInput pin."
+                )
+            if ui in col_rw:
+                col = col_rw[ui]
+                x_lb[col] = lo
+                x_ub[col] = hi
+            elif ui in controlled_idx:
+                hard_u_ocp[controlled_idx.index(ui)] = (lo, hi)
+            else:
+                raise ValueError(
+                    f"Input {ui} is neither controlled nor RandomWalk; "
+                    "cannot apply HardBounds."
+                )
+
+    if x_lb:
+        idxbx = np.asarray(sorted(x_lb.keys()), dtype=int)
+        lbx = np.asarray([x_lb[i] for i in idxbx], dtype=float)
+        ubx = np.asarray([x_ub[i] for i in idxbx], dtype=float)
+        ocp.constraints.idxbx = idxbx
+        ocp.constraints.lbx = lbx
+        ocp.constraints.ubx = ubx
+        ocp.constraints.idxbx_0 = idxbx.copy()
+        ocp.constraints.lbx_0 = lbx.copy()
+        ocp.constraints.ubx_0 = ubx.copy()
+        ocp.constraints.idxbx_e = idxbx.copy()
+        ocp.constraints.lbx_e = lbx.copy()
+        ocp.constraints.ubx_e = ubx.copy()
+
+    pin_set = set(pin_u_idx)
+    hard_set = set(hard_u_ocp.keys())
+    idxbu = sorted(pin_set | hard_set)
+    pin_slots: list[int] = []
+    if not idxbu:
+        empty = np.zeros(0, dtype=float)
+        return [], empty, empty, []
+
+    lbu = np.zeros(len(idxbu), dtype=float)
+    ubu = np.zeros(len(idxbu), dtype=float)
+    for k, ocp_ui in enumerate(idxbu):
+        if ocp_ui in hard_u_ocp:
+            lo, hi = hard_u_ocp[ocp_ui]
+            lbu[k] = lo
+            ubu[k] = hi
+        if ocp_ui in pin_set:
+            pin_slots.append(k)
+    ocp.constraints.idxbu = np.asarray(idxbu, dtype=int)
+    ocp.constraints.lbu = lbu.copy()
+    ocp.constraints.ubu = ubu.copy()
+    return idxbu, lbu, ubu, pin_slots
+
+
+def _runtime_input_bounds(
+    solver,
+    u: np.ndarray | None,
+    n_steps: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Build ``(n_steps, nbu)`` ``lbu``/``ubu`` tables when KnownInput pins exist.
+
+    Hard-only input bounds are baked into the OCP at build time and need no
+    per-window updates. When pins are present, the full merged ``nbu`` vector
+    must be rewritten each stage (pin slots = measured ``u``, hard slots =
+    static template values).
+    """
+    pin_u_idx = getattr(solver, "_pin_u_idx", None) or []
+    if not pin_u_idx or u is None:
+        return None, None
+    nbu = int(getattr(solver, "_nbu", 0))
+    if nbu <= 0:
+        return None, None
+    lbu_t = np.asarray(solver._lbu_template, dtype=float).copy()
+    ubu_t = np.asarray(solver._ubu_template, dtype=float).copy()
+    pin_slots = list(solver._pin_slots)
+    known_inputs = np.asarray(solver._known_inputs, dtype=int)
+    pin_meas = u[known_inputs, :].T  # (n_steps, n_pin)
+    lbu_all = np.tile(lbu_t, (n_steps, 1))
+    ubu_all = np.tile(ubu_t, (n_steps, 1))
+    for s, slot in enumerate(pin_slots):
+        lbu_all[:, slot] = pin_meas[:, s]
+        ubu_all[:, slot] = pin_meas[:, s]
+    return lbu_all, ubu_all
 
 
 def _c_array(name: str, data: np.ndarray) -> str:
@@ -179,6 +311,26 @@ def _precompute_yrefs(builder, y, u, nx_base, nu, nw, n_steps):
     return yrefs
 
 
+def _split_yrefs(solver, yrefs, *, drop_zero_l1: bool = True):
+    """Split the full residual references into stage-cost ``yref`` rows and
+    exact-L1 constraint references.
+
+    Returns ``(yrefs_cost, l1_refs)``.  ``l1_refs`` is ``None`` without L1
+    slack rows, or with ``drop_zero_l1`` when they are all zero: the C driver
+    starts from a fresh capsule holding the build-time ``lg = ug = 0``.  The
+    Python loop reuses one solver object, so it keeps zeros to overwrite
+    references left by an earlier run.
+    """
+    mask = getattr(solver, "_l1_mask", None)
+    if mask is None or not mask.any():
+        return yrefs, None
+    l1_refs = np.ascontiguousarray(yrefs[:, mask])
+    yrefs_cost = np.ascontiguousarray(yrefs[:, ~mask])
+    if drop_zero_l1 and not np.any(l1_refs):
+        l1_refs = None
+    return yrefs_cost, l1_refs
+
+
 def _lti_fast_enabled(
     lti_linear_ls_fast: bool,
     linear_ls: bool,
@@ -212,6 +364,7 @@ def _configure_nlp_solver(
     nlp_solver_max_iter: int | None,
     qp_solver: str,
     N_horizon: int,
+    hpipm_mode: str = "SPEED_ABS",
 ) -> None:
     """Apply NLP/QP options tuned for warm-started sliding-window MHE."""
     ocp.solver_options.nlp_solver_type = nlp_solver_type
@@ -220,7 +373,7 @@ def _configure_nlp_solver(
     ocp.solver_options.nlp_solver_max_iter = nlp_solver_max_iter
     ocp.solver_options.qp_solver = qp_solver
     if qp_solver == "PARTIAL_CONDENSING_HPIPM":
-        ocp.solver_options.hpipm_mode = "SPEED_ABS"
+        ocp.solver_options.hpipm_mode = hpipm_mode
         ocp.solver_options.qp_solver_cond_N = N_horizon
         ocp.solver_options.qp_solver_warm_start = 1
         ocp.solver_options.nlp_solver_warm_start_first_qp = True
@@ -290,6 +443,8 @@ def build_mhe_solver(
     nlp_solver_max_iter: int | None = None,
     qp_solver: str = "PARTIAL_CONDENSING_HPIPM",
     lti_linear_ls_fast: bool = True,
+    hpipm_mode: str | None = None,
+    verbose: bool = False,
 ):
     """Build an Acados MHE solver from an objective.
 
@@ -322,6 +477,15 @@ def build_mhe_solver(
         window.  Stored on the solver as ``solver._lti_linear_ls_fast``.  Has no
         effect on :func:`~openmhe.run_solver` (Python loop always uses full
         Acados solves).
+    hpipm_mode : str or None
+        HPIPM mode for ``PARTIAL_CONDENSING_HPIPM``.  ``None`` picks
+        ``'SPEED_ABS'`` without exact-L1 rows and ``'SPEED'`` with them: the
+        slack inequalities need the interior-point residual checks that
+        ``SPEED_ABS`` skips (its loose stop gave ~5e-2 state errors on the
+        shaft-line bench, ``SPEED`` ~3e-3 for ~10% more time).
+    verbose : bool
+        If ``True``, print Acados code-generation and ``make`` output. Default
+        ``False``.
     """
     arrival_cost = builder.arrival_cost
     if P_arrival is not None and arrival_cost is not None:
@@ -376,7 +540,23 @@ def build_mhe_solver(
     process_terms = [t for t in builder.terms if term_kind(t) == "PROCESS"]
     if len(process_terms) != 1:
         raise ValueError("Objective must contain exactly one ProcessTerm.")
-    if n_rw:
+    G_user = getattr(process_terms[0], "G", None)
+    if G_user is not None:
+        # User noise-input matrix: channels [G w; RW increments].
+        if G_user.shape[0] != nx_base:
+            raise ValueError(
+                f"ProcessTerm G has {G_user.shape[0]} rows; the plant has {nx_base} states."
+            )
+        nw_user = G_user.shape[1]
+        W_proc = np.zeros((nw_user + n_rw, nw_user + n_rw))
+        W_proc[:nw_user, :nw_user] = process_terms[0].weight.W
+        G_proc = np.zeros((nx_base + n_rw, nw_user + n_rw))
+        G_proc[:nx_base, :nw_user] = G_user
+        for j in range(n_rw):
+            W_proc[nw_user + j, nw_user + j] = rw_lambdas[j]
+            G_proc[nx_base + j, nw_user + j] = 1.0
+        nw = nw_user + n_rw
+    elif n_rw:
         W_proc = merge_process_weight(
             process_terms[0], nx_base, rw_indices, rw_lambdas
         )
@@ -388,7 +568,8 @@ def build_mhe_solver(
         )
     else:
         W_proc = np.asarray(process_terms[0].weight.W, dtype=float)
-    nw, W_proc, G_proc = sparse_process_noise_config(W_proc, nx_base, n_rw)
+    if G_user is None:
+        nw, W_proc, G_proc = sparse_process_noise_config(W_proc, nx_base, n_rw)
     process_terms[0].weight.W = W_proc
     process_terms[0].weight.dim = nw
     process_terms[0]._G_proc = G_proc
@@ -449,9 +630,9 @@ def build_mhe_solver(
             return nw
         return term.weight.dim
 
-    n_residual = sum(_residual_dim(t) for t in cost_terms(builder))
-    Vx = np.zeros((n_residual, nx))
-    Vu = np.zeros((n_residual, nu_err))
+    n_residual_full = sum(_residual_dim(t) for t in cost_terms(builder))
+    Vx = np.zeros((n_residual_full, nx))
+    Vu = np.zeros((n_residual_full, nu_err))
     row = 0
 
     for term in builder.terms:
@@ -520,6 +701,18 @@ def build_mhe_solver(
         else:
             raise ValueError(f"Unsupported term type: {kind}")
 
+    # Exact-L1 rows leave the stage cost and become soft general constraints.
+    l1_mask = slack_row_mask(builder)
+    n_l1 = int(l1_mask.sum())
+    Vx_l1, Vu_l1 = Vx[l1_mask], Vu[l1_mask]
+    Vx, Vu = Vx[~l1_mask], Vu[~l1_mask]
+    n_residual = Vx.shape[0]
+    if n_residual == 0:
+        raise ValueError(
+            "At least one cost term must stay in the stage cost "
+            "(not every term can use exact L1Penalty)."
+        )
+
     ocp = AcadosOcp()
     _configure_acados_codegen(ocp)
     ocp.model = model
@@ -527,21 +720,32 @@ def build_mhe_solver(
     ocp.solver_options.tf = N_horizon * dt
     ocp.solver_options.integrator_type = "DISCRETE"
     ocp.solver_options.hessian_approx = "GAUSS_NEWTON"
+    if hpipm_mode is None:
+        hpipm_mode = "SPEED" if n_l1 else "SPEED_ABS"
     _configure_nlp_solver(
         ocp,
         nlp_solver_type=nlp_solver_type,
         nlp_solver_max_iter=nlp_solver_max_iter,
         qp_solver=qp_solver,
         N_horizon=N_horizon,
+        hpipm_mode=hpipm_mode,
     )
 
     pin_u_idx: list[int] = []
     if known_inputs:
         pin_u_idx = [controlled_idx.index(ui) for ui in known_inputs]
         pin_u_idx = sorted(pin_u_idx)
-        ocp.constraints.idxbu = np.asarray(pin_u_idx, dtype=int)
-        ocp.constraints.lbu = np.zeros(len(pin_u_idx))
-        ocp.constraints.ubu = np.zeros(len(pin_u_idx))
+
+    idxbu, lbu_template, ubu_template, pin_slots = _apply_hard_bounds(
+        ocp,
+        getattr(builder, "hard_bounds", None),
+        nx_base=nx_base,
+        nu=nu,
+        controlled_idx=controlled_idx,
+        col_rw=col_rw,
+        known_inputs=known_inputs,
+        pin_u_idx=pin_u_idx,
+    )
 
     arrival_state_idx = (
         plant_arrival_state_indices(G_proc, nx_base) if P_arrival is not None else None
@@ -578,8 +782,13 @@ def build_mhe_solver(
             arrival_state_idx,
         )
 
+    if n_l1:
+        build_slack_l1_constraints(ocp, Vx_l1, Vu_l1, slack_weights(builder))
+
     mode = cost_mode_tag(builder)
     linear_ls = mode == "ls"
+    if n_l1:
+        mode = f"{mode}_l1"
     if linear_ls:
         _write_codegen_extra(
             linear_ls=True,
@@ -590,14 +799,17 @@ def build_mhe_solver(
             B_aug=B_aug,
             Vx=Vx,
             Vu=Vu,
-            W=stack_weights(builder),
+            W=stack_weights(builder, include_slack=False),
         )
     n_known = len(known_inputs)
+    w_tag = hashlib.sha1(
+        np.ascontiguousarray(stack_weights(builder), dtype=np.float64).tobytes()
+    ).hexdigest()[:10]
     json_name = (
-        f"mhe_{mode}_{nlp_solver_type.lower()}_nr{n_residual}_nx{nx}_nu{nu}"
-        f"_nrw{n_rw}_nfd{n_fd}_nsd{n_sd}_nk{n_known}_N{N_horizon}.json"
+        f"mhe_{mode}_{nlp_solver_type.lower()}_nr{n_residual_full}_nx{nx}_nu{nu}"
+        f"_nrw{n_rw}_nfd{n_fd}_nsd{n_sd}_nk{n_known}_N{N_horizon}_w{w_tag}.json"
     )
-    solver = AcadosOcpSolver(ocp, json_file=mhe_json_path(json_name))
+    solver = AcadosOcpSolver(ocp, json_file=mhe_json_path(json_name), verbose=verbose)
     solver._nu = nu
     solver._nu_ctrl = nu_ctrl
     solver._nx = nx
@@ -611,6 +823,8 @@ def build_mhe_solver(
     solver._builder = builder
     solver._arrival_slice = arrival_slice
     solver._n_residual_0 = n_residual_0
+    solver._l1_mask = l1_mask
+    solver._n_l1 = n_l1
     solver._rw_indices = rw_indices
     solver._fd_indices = fd_indices
     solver._sd_indices = sd_indices
@@ -623,6 +837,11 @@ def build_mhe_solver(
     solver._known_inputs = known_inputs
     solver._unknown_inputs = unknown_inputs
     solver._pin_u_idx = pin_u_idx
+    solver._idxbu = idxbu
+    solver._nbu = len(idxbu)
+    solver._lbu_template = lbu_template
+    solver._ubu_template = ubu_template
+    solver._pin_slots = pin_slots
     solver._cost_mode = mode
     solver._arrival_cost = arrival_cost
     solver._W0_template = W0_template
@@ -661,10 +880,42 @@ def build_mhe_solver(
             solver._filter_alpha = float(arrival_cost._alpha)
             solver._filter_beta = float(arrival_cost._beta)
             solver._filter_kappa = float(arrival_cost._kappa)
+    # With exact-L1 rows the C driver keeps vector-only QP assembly but does
+    # not reuse the condensed LHS (the slack inequalities change it).
     solver._lti_linear_ls_fast = _lti_fast_enabled(
         lti_linear_ls_fast, linear_ls, nlp_solver_type, stacklevel=2
     )
     return solver
+
+
+def _fill_arrival_inputs(
+    u_arrival,
+    u_hat,
+    t_start,
+    unmeasured,
+    output_stage,
+    window_idx,
+    filled,
+):
+    """Copy causal estimates of unmeasured inputs into the arrival-filter ``u``.
+
+    Column ``t - output_stage`` of ``u_hat`` is the estimate at time ``t``. It
+    is available once that window has finished, i.e. while its index is below
+    ``window_idx``. Returns the last time index considered.
+    """
+    t = filled + 1
+    while t <= t_start:
+        col = t - output_stage
+        if col >= window_idx:
+            break
+        if col >= 0:
+            for ui in unmeasured:
+                value = u_hat[ui, col]
+                if np.isfinite(value):
+                    u_arrival[ui, t] = value
+        filled = t
+        t += 1
+    return filled
 
 
 def run_solver(solver, y, u, post_steps=None, *, output_stage=None, stop_at_idx=None, require_success=False):
@@ -733,15 +984,20 @@ def run_solver(solver, y, u, post_steps=None, *, output_stage=None, stop_at_idx=
         builder, solver._rw_indices, solver._fd_indices, solver._sd_indices
     )
 
-    yrefs = _precompute_yrefs(builder, y, u, nx_base, nu, nw, n_steps)
-    pin_vals_all = None
-    if solver._pin_u_idx and u is not None:
-        known_inputs = np.asarray(solver._known_inputs, dtype=int)
-        pin_vals_all = u[known_inputs, :].T
+    yrefs, l1_refs = _split_yrefs(
+        solver,
+        _precompute_yrefs(builder, y, u, nx_base, nu, nw, n_steps),
+        drop_zero_l1=False,
+    )
+    lbu_all, ubu_all = _runtime_input_bounds(solver, u, n_steps)
 
     arrival_cost = getattr(solver, "_arrival_cost", None)
     if arrival_cost is not None:
         arrival_cost.reset()
+    u_arrival = None
+    arrival_filled = -1
+    if arrival_cost is not None and unmeasured and u is not None:
+        u_arrival = np.array(u, dtype=float, copy=True)
 
     _post_steps = list(post_steps) if post_steps is not None else []
     for step in _post_steps:
@@ -754,7 +1010,6 @@ def run_solver(solver, y, u, post_steps=None, *, output_stage=None, stop_at_idx=
     n_residual_0 = solver._n_residual_0
     W0_template = solver._W0_template
     arrival_W_slice = solver._arrival_W_slice
-    pin_u_idx = solver._pin_u_idx
     dynamic_arrival = (
         arrival_cost is not None
         and arrival_cost.is_dynamic
@@ -766,7 +1021,19 @@ def run_solver(solver, y, u, post_steps=None, *, output_stage=None, stop_at_idx=
         x_bar = x_prior[:nx_base]
         P_arr = None
         if arrival_cost is not None:
-            x_bar, P_arr = arrival_cost.window_prior(t_start, y, u)
+            u_filter = u
+            if u_arrival is not None:
+                arrival_filled = _fill_arrival_inputs(
+                    u_arrival,
+                    _u_hat_raw,
+                    t_start,
+                    unmeasured,
+                    out_stage,
+                    idx,
+                    arrival_filled,
+                )
+                u_filter = u_arrival
+            x_bar, P_arr = arrival_cost.window_prior(t_start, y, u_filter)
 
         u_seed = seed_reg_state_prior(
             x_prior,
@@ -798,10 +1065,12 @@ def run_solver(solver, y, u, post_steps=None, *, output_stage=None, stop_at_idx=
             t_idx = k - N + j
             yref = yrefs[t_idx]
 
-            if pin_u_idx and pin_vals_all is not None:
-                pin_vals = pin_vals_all[t_idx]
-                solver.set(j, "lbu", pin_vals)
-                solver.set(j, "ubu", pin_vals)
+            if lbu_all is not None and ubu_all is not None:
+                solver.set(j, "lbu", lbu_all[t_idx])
+                solver.set(j, "ubu", ubu_all[t_idx])
+            if l1_refs is not None:
+                solver.constraints_set(j, "lg", l1_refs[t_idx])
+                solver.constraints_set(j, "ug", l1_refs[t_idx])
 
             if j == 0 and has_arrival:
                 yref0[: yref.size] = yref

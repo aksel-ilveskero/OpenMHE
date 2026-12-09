@@ -2,7 +2,8 @@
  * Implementation of the LTI + LINEAR_LS fast SQP-RTI path.
  *
  * Algorithm (per window, after window 0 has built ``lhs_valid``):
- *   1. ``update_qp_matrices`` on dynamics / cost / constraints (no Hessians).
+ *   1. Dynamics defect only (``compute_fun``; Jacobian kept in ``qp_in``),
+ *      ``update_qp_matrices`` on cost / constraints (no Hessians).
  *   2. Levenberg-Marquardt regularisation term into the QP.
  *   3. ``ocp_nlp_approximate_qp_vectors_sqp`` (rhs only).
  *   4. ``ocp_nlp_solve_qp_and_correct_dual`` with ``precondensed_lhs=true``.
@@ -64,7 +65,12 @@ static void openmhe_approximate_qp_vectors_only(
 
     for (int i = 0; i <= N; ++i) {
         if (i < N) {
-            config->dynamics[i]->update_qp_matrices(
+            /*
+             * Defect only.  ``update_qp_matrices`` would re-evaluate the
+             * constant dynamics Jacobian; the module's ``BAbt`` points into
+             * ``qp_in`` and still holds it from the last full solve.
+             */
+            config->dynamics[i]->compute_fun(
                 config->dynamics[i], dims->dynamics[i], nlp_in->dynamics[i],
                 nlp_opts->dynamics[i], nlp_mem->dynamics[i],
                 nlp_work->dynamics[i]);
